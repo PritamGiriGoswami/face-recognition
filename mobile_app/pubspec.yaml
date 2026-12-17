@@ -26,6 +26,7 @@ dependencies:
   cloud_firestore: ^6.4.1
   firebase_storage: ^13.4.1
   firebase_analytics: ^12.4.1
+  firebase_messaging: ^16.1.0
   local_auth: ^2.2.0
   encrypt: ^5.0.1
   flutter_secure_storage: ^9.0.0
@@ -42,9 +43,12 @@ dependencies:
   tflite_flutter: ^0.12.1
   google_mlkit_face_detection: ^0.13.2
   crypto: ^3.0.7
+  fl_chart: ^1.2.0
 
 dev_dependencies:
   flutter_test:
+    sdk: flutter
+  integration_test:
     sdk: flutter
   flutter_lints: ^3.0.0
 

@@ -9,8 +9,19 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/api_service.dart';
+import '../theme/glass_theme.dart';
 import 'student_dashboard_screen.dart';
 import 'registration_screen.dart';
+
+/// Loads the data rendered by the admin panel.
+///
+/// This is a plain injectable function so the dashboard can be exercised in
+/// widget tests without a live Google/Firebase backend. The seam is only used
+/// when a custom loader is provided; the production app keeps reading stats,
+/// attendance and users directly from Firestore (plus HTTP for the backend
+/// tabs), exactly as before.
+typedef AdminPanelDataLoader = Future<AdminPanelData> Function(
+    String token, String email, Map<String, String> filters);
 
 class AdminPanelScreen extends StatefulWidget {
   final String token;
@@ -20,15 +31,22 @@ class AdminPanelScreen extends StatefulWidget {
     super.key,
     required this.token,
     required this.email,
+    this.panelDataLoader,
   });
+
+  /// Optional seam over [ApiService] used only by widget tests (and any
+  /// embedder that wants to provide its own data source). When `null`, the
+  /// panel loads its stats / attendance / users directly from Firestore.
+  final AdminPanelDataLoader? panelDataLoader;
 
   @override
   State<AdminPanelScreen> createState() => _AdminPanelScreenState();
 }
 
 class _AdminPanelScreenState extends State<AdminPanelScreen> {
-  late Future<_AdminPanelData> _panelFuture;
+  late Future<AdminPanelData> _panelFuture;
   int _currentIndex = 0;
+  bool _denied = false;
   final _startDateController = TextEditingController();
   final _endDateController = TextEditingController();
   final _classController = TextEditingController();
@@ -42,14 +60,32 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
     _panelFuture = _loadPanelData();
   }
 
-  Future<_AdminPanelData> _loadPanelData() async {
+  Future<AdminPanelData> _loadPanelData() async {
+    // When an embedder injected its own data source (widget tests, or any
+    // custom backend) the panel renders that directly, skipping Firestore.
+    final loader = widget.panelDataLoader;
+    if (loader != null) {
+      return loader(widget.token, widget.email, _currentFilters());
+    }
+
+    // Service-layer authorization: only verified admins may manage
+    // attendance data (roles are enforced from Firestore, not just the UI).
+    final allowed = await ApiService.isAdminEmail(widget.email);
+    if (!mounted) {
+      return const AdminPanelData(stats: {}, attendance: [], users: []);
+    }
+    if (!allowed) {
+      setState(() => _denied = true);
+      return const AdminPanelData(stats: {}, attendance: [], users: []);
+    }
+
     final filters = _currentFilters();
     final results = await Future.wait([
       ApiService.getAdminStats(widget.token, filters: filters),
       ApiService.getAttendance(widget.token, filters: filters),
       ApiService.getUsers(widget.token),
     ]);
-    return _AdminPanelData(
+    return AdminPanelData(
       stats: results[0] as Map<String, dynamic>,
       attendance: results[1] as List<dynamic>,
       users: results[2] as List<dynamic>,
@@ -221,6 +257,33 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
   }
 
   Future<void> _exportReport(String format) async {
+    final directory = await getApplicationDocumentsDirectory();
+    final path =
+        '${directory.path}/attendance_report_${DateTime.now().millisecondsSinceEpoch}.$format';
+
+    // CSV is generated client-side from Firestore data so the admin can
+    // export reports without depending on the external backend/tunnel.
+    if (format == 'csv') {
+      try {
+        final records =
+            await ApiService.getAttendance(widget.token, filters: _currentFilters());
+        final csv = ApiService.buildAttendanceCsv(records);
+        await File(path).writeAsString(csv);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('CSV report saved: $path')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Export failed: ${e.toString()}')),
+          );
+        }
+      }
+      return;
+    }
+
     try {
       final response = await ApiService.downloadAttendanceReport(
         widget.token,
@@ -230,9 +293,6 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       if (response.statusCode != 200) {
         throw Exception('Export failed with status ${response.statusCode}');
       }
-      final directory = await getApplicationDocumentsDirectory();
-      final path =
-          '${directory.path}/attendance_report_${DateTime.now().millisecondsSinceEpoch}.$format';
       final file = File(path);
       await file.writeAsBytes(response.bodyBytes);
       if (mounted) {
@@ -313,58 +373,78 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
         TextEditingController(text: user['class_name'] ?? '');
     final departmentController =
         TextEditingController(text: user['department'] ?? '');
+    var role = user['role']?.toString() ?? 'user';
 
     final updated = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Edit User'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameController,
-              decoration: const InputDecoration(
-                labelText: 'Full Name',
-                prefixIcon: Icon(Icons.person_outline),
-              ),
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Edit User'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameController,
+                  decoration: const InputDecoration(
+                    labelText: 'Full Name',
+                    prefixIcon: Icon(Icons.person_outline),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: emailController,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(
+                    labelText: 'Email Address',
+                    prefixIcon: Icon(Icons.email_outlined),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: classController,
+                  decoration: const InputDecoration(
+                    labelText: 'Class',
+                    prefixIcon: Icon(Icons.school_outlined),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: departmentController,
+                  decoration: const InputDecoration(
+                    labelText: 'Department',
+                    prefixIcon: Icon(Icons.business_outlined),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: role,
+                  decoration: const InputDecoration(
+                    labelText: 'Role',
+                    prefixIcon: Icon(Icons.admin_panel_settings_outlined),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'user', child: Text('User')),
+                    DropdownMenuItem(value: 'admin', child: Text('Admin')),
+                  ],
+                  onChanged: (value) {
+                    setDialogState(() => role = value ?? 'user');
+                  },
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: emailController,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(
-                labelText: 'Email Address',
-                prefixIcon: Icon(Icons.email_outlined),
-              ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: classController,
-              decoration: const InputDecoration(
-                labelText: 'Class',
-                prefixIcon: Icon(Icons.school_outlined),
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: departmentController,
-              decoration: const InputDecoration(
-                labelText: 'Department',
-                prefixIcon: Icon(Icons.business_outlined),
-              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Save'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
 
@@ -386,6 +466,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
         email,
         className: classController.text.trim(),
         department: departmentController.text.trim(),
+        role: role,
       );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -434,189 +515,245 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final config = GlassConfig.of(context);
     return Scaffold(
-      backgroundColor: TeslaTheme.surface,
+      backgroundColor: Colors.transparent,
+      extendBodyBehindAppBar: true,
       appBar: PreferredSize(
         preferredSize: const Size.fromHeight(70),
-        child: Container(
-          padding: EdgeInsets.only(
-            top: MediaQuery.of(context).padding.top + 12, 
-            left: 24, 
-            right: 16, 
-            bottom: 12
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: config.fill,
+            border: Border(bottom: BorderSide(color: config.border, width: 1)),
           ),
-          decoration: const BoxDecoration(
-            color: TeslaTheme.surface,
-            border: Border(bottom: BorderSide(color: TeslaTheme.surfaceHighest, width: 1)),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text('Admin Panel', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: TeslaTheme.onSurface, letterSpacing: -0.5)),
-                  const SizedBox(height: 2),
-                  Text(
-                    widget.email,
-                    style: const TextStyle(fontSize: 12, color: TeslaTheme.onSurfaceVariant),
+          child: Padding(
+            padding: EdgeInsets.only(
+              top: MediaQuery.of(context).padding.top + 4,
+              left: 24,
+              right: 12,
+              bottom: 8,
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Admin Panel',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: scheme.onSurface,
+                          letterSpacing: -0.5,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        widget.email,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildTopIconButton(Icons.filter_list_rounded, _openFilterDialog),
-                  const SizedBox(width: 12),
-                  _buildTopIconButton(Icons.refresh_rounded, _refresh),
-                  const SizedBox(width: 12),
-                  _buildTopIconButton(Icons.logout_rounded, _logout, color: TeslaTheme.error),
-                ],
-              ),
-            ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _buildTopIconButton(
+                        context, Icons.filter_list_rounded, _openFilterDialog),
+                    const SizedBox(width: 12),
+                    _buildTopIconButton(
+                        context, Icons.refresh_rounded, _refresh),
+                    const SizedBox(width: 12),
+                    _buildTopIconButton(
+                        context, Icons.logout_rounded, _logout,
+                        color: scheme.error),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
-      body: FutureBuilder<_AdminPanelData>(
-        future: _panelFuture,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator(color: TeslaTheme.primary));
-          }
-          if (snapshot.hasError) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text('Error: ', style: const TextStyle(color: TeslaTheme.error)),
+      body: GlassBackground(
+        child: _denied
+            ? _buildAccessDenied()
+            : FutureBuilder<AdminPanelData>(
+                future: _panelFuture,
+                builder: (context, snapshot) {
+                  final scheme = Theme.of(context).colorScheme;
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return Center(
+                      child: CircularProgressIndicator(color: scheme.primary),
+                    );
+                  }
+                  if (snapshot.hasError) {
+                    return const TeslaEmptyState(
+                      icon: Icons.cloud_off_outlined,
+                      title: 'Error loading data',
+                      message: 'Please pull down to refresh.',
+                    );
+                  }
+                  final data = snapshot.data!;
+                  final tabs = [
+                    _OverviewTab(
+                      stats: data.stats,
+                      recent: data.attendance,
+                      filterSummary: _filterSummary(),
+                      onToday: _setTodayFilter,
+                      onThisMonth: _setMonthFilter,
+                    ),
+                    _AttendanceTab(
+                      records: data.attendance,
+                      filterSummary: _filterSummary(),
+                      onExportCsv: () => _exportReport('csv'),
+                      onExportPdf: () => _exportReport('pdf'),
+                      onExportExcel: () => _exportReport('xlsx'),
+                    ),
+                    _UsersTab(
+                      users: data.users,
+                      onEditUser: _editUser,
+                      onToggleUserActive: _toggleUserActive,
+                      onDeleteUser: _deleteUser,
+                      onRefresh: _refresh,
+                    ),
+                    _LiveCameraTab(token: widget.token),
+                    _OrganizationTab(token: widget.token),
+                    _DevicesTab(token: widget.token),
+                    _SettingsTab(token: widget.token),
+                  ];
+                  return IndexedStack(
+                    index: _currentIndex,
+                    children: tabs,
+                  );
+                },
               ),
-            );
-          }
-          final data = snapshot.data!;
-          final tabs = [
-            _OverviewTab(
-              stats: data.stats,
-              filterSummary: _filterSummary(),
-              onToday: _setTodayFilter,
-              onThisMonth: _setMonthFilter,
-            ),
-            _AttendanceTab(
-              records: data.attendance,
-              filterSummary: _filterSummary(),
-              onExportCsv: () => _exportReport('csv'),
-              onExportPdf: () => _exportReport('pdf'),
-              onExportExcel: () => _exportReport('xlsx'),
-            ),
-            _UsersTab(
-              users: data.users,
-              onEditUser: _editUser,
-              onToggleUserActive: _toggleUserActive,
-              onDeleteUser: _deleteUser,
-              onRefresh: _refresh,
-            ),
-            _LiveCameraTab(token: widget.token),
-            _OrganizationTab(token: widget.token),
-            _DevicesTab(token: widget.token),
-            _SettingsTab(token: widget.token),
-          ];
-          return IndexedStack(
-            index: _currentIndex,
-            children: tabs,
-          );
-        },
       ),
-      bottomNavigationBar: SafeArea(
-        child: Container(
-          height: 85,
-          decoration: const BoxDecoration(
-            color: TeslaTheme.surface,
-            border: Border(top: BorderSide(color: TeslaTheme.surfaceHighest, width: 1)),
-          ),
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-            children: [
-              _buildNavItem(0, Icons.insights_rounded, 'Overview'),
-              _buildNavItem(1, Icons.event_available_rounded, 'Attendance'),
-              _buildNavItem(2, Icons.people_alt_rounded, 'Users'),
-              _buildNavItem(3, Icons.camera_outdoor_rounded, 'Camera'),
-              _buildNavItem(4, Icons.business_rounded, 'Organization'),
-              _buildNavItem(5, Icons.devices_rounded, 'Devices'),
-              _buildNavItem(6, Icons.settings_rounded, 'Settings'),
-            ],
-          ),
-        ),
+      bottomNavigationBar: GlassNavigationDock(
+        selectedOnly: true,
+        scrollable: true,
+        fillHeight: false,
+        selectedIndex: _currentIndex,
+        items: [
+          GlassNavItem(
+              icon: Icons.insights_rounded,
+              selectedIcon: Icons.insights_rounded,
+              label: 'Dashboard',
+              onTap: () => setState(() => _currentIndex = 0)),
+          GlassNavItem(
+              icon: Icons.event_available_rounded,
+              selectedIcon: Icons.event_available_rounded,
+              label: 'Attendance',
+              onTap: () => setState(() => _currentIndex = 1)),
+          GlassNavItem(
+              icon: Icons.people_alt_rounded,
+              selectedIcon: Icons.people_alt_rounded,
+              label: 'Users',
+              onTap: () => setState(() => _currentIndex = 2)),
+          GlassNavItem(
+              icon: Icons.camera_outdoor_rounded,
+              selectedIcon: Icons.camera_outdoor_rounded,
+              label: 'Camera',
+              onTap: () => setState(() => _currentIndex = 3)),
+          GlassNavItem(
+              icon: Icons.business_rounded,
+              selectedIcon: Icons.business_rounded,
+              label: 'Organization',
+              onTap: () => setState(() => _currentIndex = 4)),
+          GlassNavItem(
+              icon: Icons.devices_rounded,
+              selectedIcon: Icons.devices_rounded,
+              label: 'Devices',
+              onTap: () => setState(() => _currentIndex = 5)),
+          GlassNavItem(
+              icon: Icons.settings_rounded,
+              selectedIcon: Icons.settings_rounded,
+              label: 'Settings',
+              onTap: () => setState(() => _currentIndex = 6)),
+        ],
       ),
     );
   }
 
-  Widget _buildTopIconButton(IconData icon, VoidCallback onTap, {Color? color}) {
+  Widget _buildTopIconButton(
+      BuildContext context, IconData icon, VoidCallback onTap,
+      {Color? color}) {
+    final scheme = Theme.of(context).colorScheme;
+    final config = GlassConfig.of(context);
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(24),
       child: Container(
         padding: const EdgeInsets.all(10),
-        decoration: const BoxDecoration(
-          color: TeslaTheme.surfaceHighest,
+        decoration: BoxDecoration(
+          color: config.fill,
           shape: BoxShape.circle,
+          border: Border.all(color: config.border),
         ),
-        child: Icon(icon, size: 20, color: color ?? TeslaTheme.onSurface),
+        child: Icon(icon, size: 20, color: color ?? scheme.onSurfaceVariant),
       ),
     );
   }
 
-  Widget _buildNavItem(int index, IconData icon, String label) {
-    final isSelected = _currentIndex == index;
-    return GestureDetector(
-      onTap: () => setState(() => _currentIndex = index),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 250),
-        curve: Curves.easeOutCirc,
-        margin: const EdgeInsets.only(right: 12),
-        padding: EdgeInsets.symmetric(horizontal: isSelected ? 20 : 16, vertical: 10),
-        decoration: BoxDecoration(
-          color: isSelected ? TeslaTheme.primary.withOpacity(0.15) : Colors.transparent,
-          borderRadius: BorderRadius.circular(30),
-          border: Border.all(
-            color: isSelected ? TeslaTheme.primary.withOpacity(0.3) : Colors.transparent,
-            width: 1,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
+  Widget _buildAccessDenied() {
+    final scheme = Theme.of(context).colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              icon,
-              color: isSelected ? TeslaTheme.primary : TeslaTheme.onSurfaceVariant,
-              size: 24,
+            Icon(Icons.gpp_bad_outlined, size: 72, color: scheme.error),
+            const SizedBox(height: 16),
+            Text(
+              'Access denied',
+              style: TextStyle(
+                  color: scheme.onSurface,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600),
             ),
-            if (isSelected) ...[
-              const SizedBox(width: 8),
-              Text(
-                label,
-                style: const TextStyle(
-                  color: TeslaTheme.primary,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.3,
-                ),
-              ),
-            ],
+            const SizedBox(height: 8),
+            Text(
+              'You do not have administrator privileges to manage '
+              'attendance records.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                  color: scheme.onSurfaceVariant, fontSize: 14),
+            ),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              onPressed: _logout,
+              icon: const Icon(Icons.login),
+              label: const Text('Sign in as a different user'),
+            ),
           ],
         ),
       ),
-    );  }
+    );
+  }
 }
 
 class _OverviewTab extends StatelessWidget {
   final Map<String, dynamic> stats;
+  final List<dynamic> recent;
   final String filterSummary;
   final VoidCallback onToday;
   final VoidCallback onThisMonth;
 
   const _OverviewTab({
     required this.stats,
+    required this.recent,
     required this.filterSummary,
     required this.onToday,
     required this.onThisMonth,
@@ -624,86 +761,146 @@ class _OverviewTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final config = GlassConfig.of(context);
     final tiles = [
-      _StatTileData('Total Users', stats['total_users'], Icons.people),
-      _StatTileData('Present', stats['today_present'], Icons.task_alt),
-      _StatTileData('Absent', stats['today_absent'], Icons.person_off),
-      _StatTileData('Late', stats['late_arrivals'], Icons.schedule),
+      _StatTileData('Total Users', stats['total_users'], Icons.people,
+          scheme.primary),
+      _StatTileData('Present Today', stats['today_present'], Icons.task_alt,
+          TeslaTheme.success),
+      _StatTileData('Absent Today', stats['today_absent'], Icons.person_off,
+          TeslaTheme.error),
+      _StatTileData('Late Today', stats['late_arrivals'], Icons.schedule,
+          TeslaTheme.late),
       _StatTileData(
-        'Checked In',
-        stats['currently_checked_in'],
-        Icons.login,
-      ),
+          'Checked In',
+          stats['currently_checked_in'],
+          Icons.login,
+          scheme.tertiary),
       _StatTileData(
-        'Records',
-        stats['total_attendance_records'],
-        Icons.receipt_long,
-      ),
+          'Records',
+          stats['total_attendance_records'],
+          Icons.receipt_long,
+          scheme.onSurfaceVariant),
     ];
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _ReportToolbar(
-          filterSummary: filterSummary,
-          actions: [
-            OutlinedButton.icon(
-              onPressed: onToday,
-              icon: const Icon(Icons.today),
-              label: const Text('Today'),
-            ),
-            OutlinedButton.icon(
-              onPressed: onThisMonth,
-              icon: const Icon(Icons.calendar_month),
-              label: const Text('Month'),
-            ),
-          ],
-        ),
-        Expanded(
-          child: GridView.builder(
-            padding: const EdgeInsets.all(16),
+    return RefreshIndicator(
+      onRefresh: () async => onToday(),
+      child: ListView(
+        padding: const EdgeInsets.only(bottom: 16),
+        children: [
+          _ReportToolbar(
+            filterSummary: filterSummary,
+            actions: [
+              OutlinedButton.icon(
+                onPressed: onToday,
+                icon: const Icon(Icons.today),
+                label: const Text('Today'),
+              ),
+              OutlinedButton.icon(
+                onPressed: onThisMonth,
+                icon: const Icon(Icons.calendar_month),
+                label: const Text('Month'),
+              ),
+            ],
+          ),
+          GridView.builder(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
             gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
               maxCrossAxisExtent: 240,
               mainAxisSpacing: 12,
               crossAxisSpacing: 12,
-              childAspectRatio: 1.35,
+              childAspectRatio: 1.15,
             ),
             itemCount: tiles.length,
             itemBuilder: (context, index) {
               final tile = tiles[index];
-              return Card(
-                elevation: 1,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
+              return Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: config.fill,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: config.border),
                 ),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Icon(
-                        tile.icon,
-                        color: Theme.of(context).colorScheme.primary,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: tile.color.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
                       ),
-                      Text(
-                        '${tile.value ?? 0}',
-                        style: Theme.of(context)
-                            .textTheme
-                            .headlineMedium
-                            ?.copyWith(
-                              fontWeight: FontWeight.w800,
-                            ),
+                      child: Icon(tile.icon, size: 18, color: tile.color),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '${tile.value ?? 0}',
+                      style: TextStyle(
+                        color: scheme.onSurface,
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                        height: 1,
                       ),
-                      Text(tile.label),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      tile.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: scheme.onSurfaceVariant,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
                 ),
               );
             },
           ),
-        ),
-      ],
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Text(
+              'Recent Attendance',
+              style: TextStyle(
+                color: TeslaTheme.onSurface,
+                fontWeight: FontWeight.w600,
+                fontSize: 16,
+              ),
+            ),
+          ),
+          if (recent.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('No recent attendance records.',
+                  style: TextStyle(color: TeslaTheme.onSurfaceVariant)),
+            )
+          else
+            ...recent.take(10).map((record) => ListTile(
+                  dense: true,
+                  leading: Icon(
+                    record['status'] == 'Present'
+                        ? Icons.check_circle
+                        : Icons.logout,
+                    color: record['status'] == 'Present'
+                        ? TeslaTheme.success
+                        : scheme.primary,
+                  ),
+                  title: Text(record['name'] ?? 'Unknown',
+                      style: TextStyle(color: scheme.onSurface)),
+                  subtitle: Text(
+                    '${record['date']}  •  In ${record['check_in_time']}'
+                    '  •  Out ${record['check_out_time']}',
+                    style: TextStyle(
+                        color: scheme.onSurfaceVariant, fontSize: 12),
+                  ),
+                  trailing: StatusChip(status: record['status'] ?? '--'),
+                )),
+        ],
+      ),
     );
   }
 }
@@ -725,6 +922,8 @@ class _AttendanceTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final config = GlassConfig.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -751,7 +950,11 @@ class _AttendanceTab extends StatelessWidget {
         ),
         Expanded(
           child: records.isEmpty
-              ? const Center(child: Text('No attendance records found.'))
+              ? const TeslaEmptyState(
+                  icon: Icons.event_busy_outlined,
+                  title: 'No attendance records found',
+                  message: 'Try adjusting your filters and try again.',
+                )
               : ListView.separated(
                   padding: const EdgeInsets.all(12),
                   itemCount: records.length,
@@ -760,42 +963,75 @@ class _AttendanceTab extends StatelessWidget {
                     final record = records[index];
                     final isPresent = record['status'] == 'Present';
                     final isLate = record['is_late'] == true;
-                    return Card(
-                      elevation: 1,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: config.fill,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: config.border),
                       ),
-                      child: ListTile(
-                        leading: CircleAvatar(
-                          backgroundColor: isPresent
-                              ? Colors.green.withValues(alpha: 0.16)
-                              : Colors.blueGrey.withValues(alpha: 0.16),
-                          child: Icon(
-                            isPresent ? Icons.check : Icons.logout,
-                            color: isPresent ? Colors.green : Colors.blueGrey,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: (isPresent
+                                    ? TeslaTheme.success
+                                    : scheme.primary)
+                                .withValues(alpha: 0.16),
+                            child: Icon(
+                              isPresent ? Icons.check : Icons.logout,
+                              color: isPresent
+                                  ? TeslaTheme.success
+                                  : scheme.primary,
+                            ),
                           ),
-                        ),
-                        title: Text(record['name'] ?? 'Unknown'),
-                        subtitle: Text(
-                          'Date: ${record['date']}\n'
-                          'Class: ${record['class_name'] ?? '--'}  Department: ${record['department'] ?? '--'}\n'
-                          'In: ${record['check_in_time']}  Out: ${record['check_out_time'] ?? '--'}',
-                        ),
-                        trailing: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Chip(label: Text(record['status'] ?? '--')),
-                            if (isLate)
-                              const Text(
-                                'Late',
-                                style: TextStyle(
-                                  color: Colors.orange,
-                                  fontWeight: FontWeight.w700,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  record['name'] ?? 'Unknown',
+                                  style: TextStyle(
+                                    color: scheme.onSurface,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 15,
+                                  ),
                                 ),
-                              ),
-                          ],
-                        ),
-                        isThreeLine: true,
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Date: ${record['date']}\n'
+                                  'Class: ${record['class_name'] ?? '--'}  '
+                                  'Department: ${record['department'] ?? '--'}\n'
+                                  'In: ${record['check_in_time']}  '
+                                  'Out: ${record['check_out_time'] ?? '--'}',
+                                  style: TextStyle(
+                                    color: scheme.onSurfaceVariant,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              StatusChip(status: record['status'] ?? '--'),
+                              if (isLate) ...[
+                                const SizedBox(height: 6),
+                                const Text(
+                                  'Late',
+                                  style: TextStyle(
+                                    color: TeslaTheme.late,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
                       ),
                     );
                   },
@@ -923,10 +1159,10 @@ class _UsersTab extends StatelessWidget {
           final user = users[index] as Map<String, dynamic>;
           final isActive = user['is_active'] == true;
           final faceBytes = _decodeFaceImage(user['face_image_base64']);
-          return Card(
-            elevation: 1,
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          return GlassCard(
+            blur: false,
+            radius: 14,
+            padding: EdgeInsets.zero,
             child: ListTile(
               leading: GestureDetector(
                 onTap: () => _showFacePreview(context, user),
@@ -937,17 +1173,60 @@ class _UsersTab extends StatelessWidget {
                 ),
               ),
               title: Row(
-                children: [
-                  Expanded(child: Text(user['name'] ?? 'Unknown')),
-                  Chip(
-                    label: Text(isActive ? 'Active' : 'Inactive'),
-                    visualDensity: VisualDensity.compact,
-                    backgroundColor: isActive
-                        ? Colors.green.withValues(alpha: 0.14)
-                        : Colors.grey.withValues(alpha: 0.18),
-                  ),
-                ],
-              ),
+                        children: [
+                          Expanded(
+                            child: Text(
+                              user['name'] ?? 'Unknown',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Flexible(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerRight,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Chip(
+                                    label: Text(user['role'] == 'admin'
+                                        ? 'Admin'
+                                        : 'User'),
+                                    visualDensity: VisualDensity.compact,
+                                    labelPadding: EdgeInsets.zero,
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6),
+                                    backgroundColor: Theme.of(context)
+                                        .colorScheme
+                                        .primary
+                                        .withValues(alpha: 0.12),
+                                    labelStyle: TextStyle(
+                                      fontSize: 11,
+                                      color:
+                                          Theme.of(context).colorScheme.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Chip(
+                                    label: Text(isActive ? 'Active' : 'Inactive'),
+                                    visualDensity: VisualDensity.compact,
+                                    labelPadding: EdgeInsets.zero,
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6),
+                                    backgroundColor: isActive
+                                        ? TeslaTheme.success
+                                            .withValues(alpha: 0.14)
+                                        : Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant
+                                            .withValues(alpha: 0.18),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
               subtitle: Text(
                 '${user['email']}\n'
                 'Class: ${user['class_name'] ?? '--'}  Department: ${user['department'] ?? '--'}\n'
@@ -1024,12 +1303,12 @@ Uint8List? _decodeFaceImage(dynamic rawImage) {
   }
 }
 
-class _AdminPanelData {
+class AdminPanelData {
   final Map<String, dynamic> stats;
   final List<dynamic> attendance;
   final List<dynamic> users;
 
-  const _AdminPanelData({
+  const AdminPanelData({
     required this.stats,
     required this.attendance,
     required this.users,
@@ -1040,8 +1319,9 @@ class _StatTileData {
   final String label;
   final dynamic value;
   final IconData icon;
+  final Color color;
 
-  const _StatTileData(this.label, this.value, this.icon);
+  const _StatTileData(this.label, this.value, this.icon, this.color);
 }
 
 class _SettingsTab extends StatefulWidget {
@@ -1736,23 +2016,71 @@ class _DevicesTabState extends State<_DevicesTab> {
       itemCount: _devices.length,
       itemBuilder: (_, i) {
         final dev = _devices[i];
-        return Card(
-          child: ListTile(
-            leading: Icon(Icons.camera_alt,
-                color: dev['status'] == 'Online' ? Colors.green : Colors.red),
-            title: Text(dev['name']),
-            subtitle: Text(
-                'ID: ${dev['device_id']}\nStatus: ${dev['status']} | Battery: ${dev['battery_level']}% | Temp: ${dev['temperature']}°C\nLast Active: ${dev['last_active']}'),
-            isThreeLine: true,
-            trailing: PopupMenuButton<String>(
-              onSelected: (action) => _performAction(dev['device_id'], action),
-              itemBuilder: (context) => const [
-                PopupMenuItem(
-                    value: 'restart_camera', child: Text('Restart Camera')),
-                PopupMenuItem(value: 'force_sync', child: Text('Force Sync')),
-                PopupMenuItem(value: 'wipe_cache', child: Text('Wipe Cache')),
-              ],
+        final isOnline = dev['status'] == 'Online';
+        final color = isOnline ? TeslaTheme.success : TeslaTheme.error;
+        return Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: Theme.of(context)
+                  .colorScheme
+                  .outlineVariant
+                  .withValues(alpha: 0.6),
             ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(Icons.camera_alt, color: color),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      dev['name'] ?? 'Device',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 15,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'ID: ${dev['device_id']}\n'
+                      'Status: ${dev['status']} | '
+                      'Battery: ${dev['battery_level']}% | '
+                      'Temp: ${dev['temperature']}°C\n'
+                      'Last Active: ${dev['last_active']}',
+                      style: TextStyle(
+                        color:
+                            Theme.of(context).colorScheme.onSurfaceVariant,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuButton<String>(
+                onSelected: (action) => _performAction(dev['device_id'], action),
+                itemBuilder: (context) => const [
+                  PopupMenuItem(
+                      value: 'restart_camera', child: Text('Restart Camera')),
+                  PopupMenuItem(value: 'force_sync', child: Text('Force Sync')),
+                  PopupMenuItem(value: 'wipe_cache', child: Text('Wipe Cache')),
+                ],
+              ),
+            ],
           ),
         );
       },
@@ -1864,9 +2192,9 @@ class _LiveCameraTabState extends State<_LiveCameraTab> {
             children: [
               const ListTile(
                 title: Text('Recent Alerts',
-                    style:
-                        TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
-                leading: Icon(Icons.warning, color: Colors.orange),
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 18)),
+                leading: Icon(Icons.warning, color: TeslaTheme.late),
               ),
               Expanded(
                 child: ListView.builder(
@@ -1875,11 +2203,15 @@ class _LiveCameraTabState extends State<_LiveCameraTab> {
                     final alert = _alerts[index];
                     final isRead = alert['is_read'] == true;
 
+                    final scheme = Theme.of(context).colorScheme;
                     return ListTile(
-                      tileColor:
-                          isRead ? null : Colors.red.withValues(alpha: 0.1),
+                      tileColor: isRead
+                          ? null
+                          : TeslaTheme.error.withValues(alpha: 0.1),
                       leading: Icon(Icons.person_off,
-                          color: isRead ? Colors.grey : Colors.red),
+                          color: isRead
+                              ? scheme.onSurfaceVariant
+                              : TeslaTheme.error),
                       title: Text(alert['message']),
                       subtitle: Text(alert['timestamp']),
                       trailing: isRead

@@ -31,7 +31,10 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     ConnectivityService.init();
   }
 
-  Future<void> _checkIn(String base64Image) async {
+  Future<void> _checkIn(
+    String base64Image, {
+    bool livenessVerified = false,
+  }) async {
     setState(() {
       _isLoading = true;
       _message = _hasManualLocation
@@ -83,8 +86,12 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     }
 
     try {
-      final response =
-          await ApiService.checkIn(base64Image, latitude: lat, longitude: lng);
+      final response = await ApiService.checkIn(
+        base64Image,
+        latitude: lat,
+        longitude: lng,
+        livenessVerified: livenessVerified,
+      );
       setState(() {
         _message = 'Success: ${response['message']}';
         _icon = Icons.verified_outlined;
@@ -155,7 +162,13 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) => CameraScreen(onImageCaptured: _checkIn),
+        builder: (_) => CameraScreen(
+          onImageCaptured: (base64, {livenessVerified = false}) =>
+              _checkIn(
+            base64,
+            livenessVerified: livenessVerified,
+          ),
+        ),
       ),
     );
   }

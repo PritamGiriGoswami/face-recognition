@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
+import '../theme/glass_theme.dart';
 import '../theme/tesla_theme.dart';
 import 'camera_screen.dart';
 
@@ -14,27 +15,60 @@ class RegistrationScreen extends StatefulWidget {
 class _RegistrationScreenState extends State<RegistrationScreen> {
   final _nameController = TextEditingController();
   final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
   final _classController = TextEditingController();
   final _departmentController = TextEditingController();
   String? _base64Image;
   bool _isLoading = false;
+  bool _obscurePassword = true;
+  bool _obscureConfirmPassword = true;
+
+  void _showError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
 
   Future<void> _register() async {
-    if (_nameController.text.isEmpty ||
-        _emailController.text.isEmpty ||
-        _base64Image == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text("Please fill all fields and capture a photo.")));
+    final name = _nameController.text.trim();
+    final email = _emailController.text.trim();
+    final password = _passwordController.text;
+    final confirmPassword = _confirmPasswordController.text;
+
+    if (name.isEmpty) {
+      _showError('Please enter your full name.');
+      return;
+    }
+    if (email.isEmpty || !email.contains('@')) {
+      _showError('Please enter a valid email address.');
+      return;
+    }
+    if (password.isEmpty) {
+      _showError('Please enter a password.');
+      return;
+    }
+    if (password.length < 6) {
+      _showError('Password must be at least 6 characters.');
+      return;
+    }
+    if (password != confirmPassword) {
+      _showError('Passwords do not match.');
+      return;
+    }
+    if (_base64Image == null) {
+      _showError('Please capture a face photo.');
       return;
     }
     setState(() => _isLoading = true);
     try {
       final response = await ApiService.register(
-        _nameController.text,
-        _emailController.text,
+        name,
+        email,
         _base64Image!,
         className: _classController.text.trim(),
         department: _departmentController.text.trim(),
+        password: password,
       );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -44,8 +78,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     } catch (e, st) {
       debugPrint('Registration error: $e\n$st');
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text("Error: ${e.toString()}")));
+        _showError(e.toString().replaceAll('Exception: ', ''));
       }
     } finally {
       if (mounted) setState(() => _isLoading = false);
@@ -57,8 +90,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
-        backgroundColor: TeslaTheme.surfaceHigh,
-        title: const Text('Backend Server Settings', style: TextStyle(color: TeslaTheme.onSurface)),
+        title: const Text('Backend Server Settings'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -80,7 +112,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel', style: TextStyle(color: TeslaTheme.onSurfaceVariant)),
+            child: const Text('Cancel'),
           ),
           TextButton(
             onPressed: () async {
@@ -111,6 +143,8 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
   void dispose() {
     _nameController.dispose();
     _emailController.dispose();
+    _passwordController.dispose();
+    _confirmPasswordController.dispose();
     _classController.dispose();
     _departmentController.dispose();
     super.dispose();
@@ -118,25 +152,26 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      backgroundColor: TeslaTheme.surface,
+      backgroundColor: Colors.transparent,
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        elevation: 0,
         title: const Text('Register User', style: TextStyle(fontSize: 18)),
-        centerTitle: true,
         actions: [
           IconButton(
             tooltip: 'Server Settings',
             onPressed: _isLoading ? null : _showServerSettings,
-            icon: const Icon(Icons.settings_outlined, color: TeslaTheme.onSurfaceVariant),
+            icon: Icon(Icons.settings_outlined, color: scheme.onSurfaceVariant),
           ),
         ],
       ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24.0),
-          child: Column(
+      body: GlassBackground(
+        child: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24.0),
+            child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               TeslaTextField(
@@ -150,6 +185,42 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                 labelText: 'Email Address',
                 prefixIcon: Icons.email_outlined,
                 keyboardType: TextInputType.emailAddress,
+              ),
+              const SizedBox(height: 16),
+              TeslaTextField(
+                controller: _passwordController,
+                labelText: 'Password',
+                prefixIcon: Icons.lock_outline,
+                obscureText: _obscurePassword,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassword
+                        ? Icons.visibility
+                        : Icons.visibility_off,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  onPressed: () => setState(
+                    () => _obscurePassword = !_obscurePassword,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              TeslaTextField(
+                controller: _confirmPasswordController,
+                labelText: 'Confirm Password',
+                prefixIcon: Icons.lock_outline,
+                obscureText: _obscureConfirmPassword,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureConfirmPassword
+                        ? Icons.visibility
+                        : Icons.visibility_off,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  onPressed: () => setState(
+                    () => _obscureConfirmPassword = !_obscureConfirmPassword,
+                  ),
+                ),
               ),
               const SizedBox(height: 16),
               TeslaTextField(
@@ -168,15 +239,16 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
               Container(
                 height: 200,
                 decoration: BoxDecoration(
-                  color: TeslaTheme.surfaceHigh,
+                  color: scheme.surfaceContainerHigh,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: TeslaTheme.outlineVariant),
+                  border: Border.all(color: scheme.outlineVariant),
                 ),
                 child: _base64Image == null
                     ? Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const Icon(Icons.face_retouching_natural, size: 64, color: TeslaTheme.onSurfaceVariant),
+                          Icon(Icons.face_retouching_natural,
+                              size: 64, color: scheme.onSurfaceVariant),
                           const SizedBox(height: 16),
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 48),
@@ -187,8 +259,11 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                                 context,
                                 MaterialPageRoute(
                                   builder: (_) => CameraScreen(
-                                    onImageCaptured: (img) =>
-                                        setState(() => _base64Image = img),
+                                    onImageCaptured:
+                                        (img, {livenessVerified = false}) =>
+                                            setState(
+                                              () => _base64Image = img,
+                                            ),
                                   ),
                                 ),
                               ),
@@ -208,11 +283,11 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           const Icon(Icons.check_circle_outline,
-                              size: 64, color: Color(0xFF4ADE80)),
+                              size: 64, color: TeslaTheme.success),
                           const SizedBox(height: 16),
                           const Text("Image Captured Successfully!",
                               style: TextStyle(
-                                  color: Color(0xFF4ADE80),
+                                  color: TeslaTheme.success,
                                   fontWeight: FontWeight.w600)),
                           const SizedBox(height: 8),
                           TextButton(
@@ -231,6 +306,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
               ),
             ],
           ),
+        ),
         ),
       ),
     );

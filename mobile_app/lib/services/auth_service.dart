@@ -61,9 +61,51 @@ class AuthService {
     return snap.data()?['role'] ?? 'student';
   }
 
-  // Send password reset email
-  Future<void> sendPasswordReset(String email) async {
-    await _auth.sendPasswordResetEmail(email: email);
+  /// Sends a password reset email and returns null on success, or a
+  /// user-friendly error message string on failure.
+  ///
+  /// Notes:
+  /// - Firebase intentionally does NOT throw for unknown emails (user
+  ///   enumeration protection), so "no exception" never guarantees the email
+  ///   was actually delivered — the UI must say so honestly.
+  /// - A thrown [FirebaseAuthException] therefore always means a real
+  ///   failure: invalid email, too many requests, network issue, or the
+  ///   Email/Password provider being disabled.
+  Future<String?> sendPasswordReset(String email) async {
+    final trimmed = email.trim();
+    if (trimmed.isEmpty) {
+      return 'Please enter your email address.';
+    }
+    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(trimmed)) {
+      return 'Please enter a valid email address.';
+    }
+    try {
+      await _auth.sendPasswordResetEmail(email: trimmed);
+      return null;
+    } on FirebaseAuthException catch (e) {
+      return _passwordResetError(e.code, e.message);
+    } catch (_) {
+      return 'Password reset failed. Please try again later.';
+    }
+  }
+
+  static String _passwordResetError(String code, String? message) {
+    switch (code) {
+      case 'invalid-email':
+        return 'Please enter a valid email address.';
+      case 'user-not-found':
+        return 'No account found with this email address. Please sign up first.';
+      case 'too-many-requests':
+        return 'Too many requests. Please wait a few minutes and try again.';
+      case 'network-request-failed':
+        return 'Network error. Check your internet connection and try again.';
+      case 'operation-not-allowed':
+        return 'Password reset is not enabled for this app. Please contact the administrator.';
+      default:
+        return (message == null || message.isEmpty)
+            ? 'Password reset failed. Please try again later.'
+            : message;
+    }
   }
 
   // Get stored JWT

@@ -5,13 +5,14 @@ import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 
 import '../theme/lumina.dart';
 import '../utils/image_picker_stub.dart'
     if (dart.library.html) '../utils/image_picker_web.dart' as web_picker;
 
 class CameraScreen extends StatefulWidget {
-  final Function(String base64Image) onImageCaptured;
+  final void Function(String base64Image, {bool livenessVerified}) onImageCaptured;
 
   const CameraScreen({super.key, required this.onImageCaptured});
 
@@ -28,6 +29,8 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _isInitializing = true;
   bool _isCapturing = false;
   bool _isSubmitting = false;
+  bool _livenessVerified = false;
+  late final FaceDetector _livenessDetector;
 
   // Active Liveness state variables
   String _livenessState =
@@ -38,6 +41,14 @@ class _CameraScreenState extends State<CameraScreen> {
   @override
   void initState() {
     super.initState();
+    _livenessDetector = FaceDetector(
+      options: FaceDetectorOptions(
+        enableClassification: true,
+        enableLandmarks: false,
+        enableContours: false,
+        performanceMode: FaceDetectorMode.accurate,
+      ),
+    );
     if (kIsWeb) {
       setState(() => _isInitializing = false);
     } else {
@@ -48,6 +59,7 @@ class _CameraScreenState extends State<CameraScreen> {
   @override
   void dispose() {
     _controller?.dispose();
+    _livenessDetector.close();
     super.dispose();
   }
 
@@ -136,7 +148,7 @@ class _CameraScreenState extends State<CameraScreen> {
     try {
       final picked = await web_picker.pickImageFromFile();
       if (picked != null) {
-        widget.onImageCaptured(picked);
+        widget.onImageCaptured(picked, livenessVerified: false);
         if (mounted) {
           Navigator.pop(context);
         }
@@ -189,7 +201,10 @@ class _CameraScreenState extends State<CameraScreen> {
     setState(() => _isSubmitting = true);
     try {
       final base64Image = await _encodeFaceImage(file);
-      widget.onImageCaptured(base64Image);
+      widget.onImageCaptured(
+        base64Image,
+        livenessVerified: _livenessVerified,
+      );
       if (mounted) {
         Navigator.pop(context);
       }
@@ -223,25 +238,50 @@ class _CameraScreenState extends State<CameraScreen> {
 
   void _startLivenessSequence() {
     if (!mounted) return;
+    _livenessVerified = false;
     setState(() {
       _livenessState = "blink";
       _livenessInstruction = "Liveness Check: Blink your eyes slowly...";
       _livenessProgress = 0.0;
     });
+    _runBlinkCheck();
+  }
 
-    int ticks = 0;
-    Future.doWhile(() async {
-      await Future.delayed(const Duration(milliseconds: 100));
-      if (!mounted || _livenessState != "blink") return false;
-      ticks++;
-      setState(() {
-        _livenessProgress = ticks / 20.0; // 2 seconds
-      });
-      if (ticks >= 20) {
-        _goToSmileStep();
-        return false;
+  Future<void> _runBlinkCheck() async {
+    bool sawOpenEyes = false;
+    bool sawClosedEyes = false;
+    for (var attempt = 0; attempt < 20; attempt++) {
+      if (!mounted || _livenessState != "blink") return;
+      await Future.delayed(const Duration(milliseconds: 180));
+      final face = await _captureAndAnalyzeFace();
+      if (face == null) continue;
+
+      final leftEye = face.leftEyeOpenProbability;
+      final rightEye = face.rightEyeOpenProbability;
+      if (leftEye != null &&
+          rightEye != null &&
+          leftEye > 0.55 &&
+          rightEye > 0.55) {
+        sawOpenEyes = true;
       }
-      return true;
+      if (leftEye != null &&
+          rightEye != null &&
+          leftEye < 0.35 &&
+          rightEye < 0.35) {
+        sawClosedEyes = true;
+      }
+      setState(() => _livenessProgress = (attempt + 1) / 20.0);
+      if (sawOpenEyes && sawClosedEyes) {
+        _goToSmileStep();
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _livenessState = "idle";
+      _livenessInstruction =
+          "Blink check not detected. Look at the camera and retry.";
+      _livenessProgress = 0.0;
     });
   }
 
@@ -252,20 +292,27 @@ class _CameraScreenState extends State<CameraScreen> {
       _livenessInstruction = "Liveness Check: Smile clearly for scan...";
       _livenessProgress = 0.0;
     });
+    _runSmileCheck();
+  }
 
-    int ticks = 0;
-    Future.doWhile(() async {
-      await Future.delayed(const Duration(milliseconds: 100));
-      if (!mounted || _livenessState != "smile") return false;
-      ticks++;
-      setState(() {
-        _livenessProgress = ticks / 20.0; // 2 seconds
-      });
-      if (ticks >= 20) {
+  Future<void> _runSmileCheck() async {
+    for (var attempt = 0; attempt < 16; attempt++) {
+      if (!mounted || _livenessState != "smile") return;
+      await Future.delayed(const Duration(milliseconds: 180));
+      final face = await _captureAndAnalyzeFace();
+      final smile = face?.smilingProbability;
+      setState(() => _livenessProgress = (attempt + 1) / 16.0);
+      if (smile != null && smile > 0.60) {
         _goToScanningStep();
-        return false;
+        return;
       }
-      return true;
+    }
+    if (!mounted) return;
+    setState(() {
+      _livenessState = "idle";
+      _livenessInstruction =
+          "Smile check not detected. Face the camera and retry.";
+      _livenessProgress = 0.0;
     });
   }
 
@@ -293,8 +340,31 @@ class _CameraScreenState extends State<CameraScreen> {
     });
   }
 
+  Future<Face?> _captureAndAnalyzeFace() async {
+    final controller = _controller;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _isCapturing) {
+      return null;
+    }
+    _isCapturing = true;
+    try {
+      final file = await controller.takePicture();
+      final input = InputImage.fromFilePath(file.path);
+      final faces = await _livenessDetector.processImage(input);
+      if (faces.isEmpty) return null;
+      return faces.first;
+    } catch (e) {
+      debugPrint('Liveness frame analysis failed: $e');
+      return null;
+    } finally {
+      _isCapturing = false;
+    }
+  }
+
   Future<void> _completeLivenessAndCapture() async {
     if (!mounted) return;
+    _livenessVerified = true;
     setState(() {
       _livenessState = "success";
       _livenessInstruction = "Biometrics Verified! Saving frame...";
@@ -319,7 +389,7 @@ class _CameraScreenState extends State<CameraScreen> {
         });
 
         final base64Image = await _encodeFaceImage(file);
-        widget.onImageCaptured(base64Image);
+        widget.onImageCaptured(base64Image, livenessVerified: true);
 
         // Success visual feedback before popping camera screen
         await Future.delayed(const Duration(milliseconds: 1200));
@@ -483,87 +553,137 @@ class _CameraScreenState extends State<CameraScreen> {
   Widget _buildLivenessHUD() {
     Color hudColor = Lumina.primary;
     IconData stepIcon = Icons.face;
+    int stepNumber = 0;
 
     if (_livenessState == "blink") {
       hudColor = Colors.amberAccent;
       stepIcon = Icons.remove_red_eye_outlined;
+      stepNumber = 1;
     } else if (_livenessState == "smile") {
       hudColor = Lumina.secondary;
       stepIcon = Icons.sentiment_satisfied_alt;
+      stepNumber = 2;
     } else if (_livenessState == "scanning") {
       hudColor = Lumina.tertiary;
       stepIcon = Icons.qr_code_scanner_outlined;
+      stepNumber = 3;
     } else if (_livenessState == "success") {
       hudColor = const Color(0xFF4ADE80);
       stepIcon = Icons.verified;
+      stepNumber = 3;
     } else if (_livenessState == "idle") {
       hudColor = Lumina.onSurfaceVariant;
       stepIcon = Icons.face;
+      stepNumber = 0;
     }
 
     return Positioned(
       top: 100,
       left: 20,
       right: 20,
-      child: Container(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 300),
         decoration: BoxDecoration(
-          color: Lumina.surfaceContainer.withValues(alpha: 0.88),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: hudColor.withValues(alpha: 0.45)),
+          color: Lumina.surfaceContainer.withValues(alpha: 0.92),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: hudColor.withValues(alpha: 0.5), width: 1.5),
           boxShadow: [
             BoxShadow(
-              color: hudColor.withValues(alpha: 0.14),
-              blurRadius: 20,
+              color: hudColor.withValues(alpha: 0.2),
+              blurRadius: 24,
+              spreadRadius: 1,
             ),
           ],
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
-          child: Row(
+          padding: const EdgeInsets.symmetric(horizontal: 18.0, vertical: 14.0),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Stack(
-                alignment: Alignment.center,
+              Row(
                 children: [
-                  SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: CircularProgressIndicator(
-                      value: _livenessProgress,
-                      color: hudColor,
-                      backgroundColor: Colors.white12,
-                      strokeWidth: 4,
+                  Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      SizedBox(
+                        width: 50,
+                        height: 50,
+                        child: CircularProgressIndicator(
+                          value: _livenessProgress,
+                          color: hudColor,
+                          backgroundColor: Colors.white12,
+                          strokeWidth: 4,
+                        ),
+                      ),
+                      Icon(stepIcon, color: hudColor, size: 26),
+                    ],
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              _livenessState.toUpperCase(),
+                              style: TextStyle(
+                                color: hudColor,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13,
+                                letterSpacing: 1.5,
+                              ),
+                            ),
+                            if (stepNumber > 0)
+                              Text(
+                                'STEP $stepNumber / 3',
+                                style: const TextStyle(
+                                  color: Lumina.onSurfaceVariant,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 11,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          _livenessInstruction,
+                          style: const TextStyle(
+                            color: Lumina.onSurface,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  Icon(stepIcon, color: hudColor, size: 24),
                 ],
               ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _livenessState.toUpperCase(),
-                      style: TextStyle(
-                        color: hudColor,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 12,
-                        letterSpacing: 1.5,
+              if (stepNumber > 0) ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: List.generate(3, (index) {
+                    final bool isActive = index < stepNumber;
+                    final bool isCurrent = index == stepNumber - 1;
+                    return Expanded(
+                      child: Container(
+                        height: 4,
+                        margin: EdgeInsets.only(right: index < 2 ? 6 : 0),
+                        decoration: BoxDecoration(
+                          color: isCurrent
+                              ? hudColor
+                              : (isActive
+                                  ? hudColor.withValues(alpha: 0.5)
+                                  : Colors.white12),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      _livenessInstruction,
-                      style: const TextStyle(
-                        color: Lumina.onSurface,
-                        fontWeight: FontWeight.w500,
-                        fontSize: 14,
-                      ),
-                    ),
-                  ],
+                    );
+                  }),
                 ),
-              ),
+              ],
             ],
           ),
         ),
